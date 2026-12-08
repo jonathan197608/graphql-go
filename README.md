@@ -166,6 +166,8 @@ schema := graphql.MustParseSchema(sdl, &RootResolver{}, nil)
 - `DisableIntrospection()` disables introspection queries.
 - `DisableFieldSelections()` disables capturing child field selections used by helper APIs (see below).
 - `DisableMemoryPooling()` disables internal execution-path memory pooling. Pooling is enabled by default; this option is intended for diagnostics and benchmark comparisons.
+- `DirectiveVisitors(...)` registers directive visitors that inspect directives applied in the schema before execution (see below).
+- `PreExecHook(fn)` registers a callback that runs once per operation, after directive visitors and before the first resolver. Returning an error aborts the operation.
 - `OverlapValidationLimit(n int)` limits overlap pair comparisons across an entire document, including fragments and repeated comparisons. The default is 100,000; zero and negative values select the default. Use a very large value such as `math.MaxInt` for effectively no limit. Exceeding the limit emits an `OverlapValidationLimitExceeded` error.
 
 ### Field Selection Inspection Helpers
@@ -183,6 +185,66 @@ Use cases include building projection lists for databases or conditionally avoid
 Performance: selection data is computed lazily only when a helper is called. If you never call them there is effectively no additional overhead. To remove even the small context value insertion you can opt out with `DisableFieldSelections()`; helpers then return empty results.
 
 For more detail and examples see the [docs](https://godoc.org/github.com/graph-gophers/graphql-go).
+
+### Directive Visitors
+
+Directives declared in the schema (for example `@auth` or `@cost`) have no effect
+by default: `@skip` and `@include` are the only ones the runtime acts upon.
+`DirectiveVisitors` is the extension point for the rest. A visitor is registered
+per directive name, runs once for every selected field carrying that directive,
+and can reject the operation by returning an error:
+
+```graphql
+directive @auth(role: Role!) on FIELD_DEFINITION
+
+type Query {
+    secret: String! @auth(role: ADMIN)
+}
+```
+
+```go
+type authVisitor struct{}
+
+func (authVisitor) Name() string { return "auth" }
+
+func (authVisitor) Visit(ctx context.Context, d graphql.DirectiveContext) error {
+    var args struct{ Role string }
+    if err := d.DecodeArgs(&args); err != nil {
+        return err
+    }
+    if role, _ := ctx.Value(roleKey{}).(string); role != args.Role {
+        return fmt.Errorf("forbidden")
+    }
+    return nil
+}
+
+schema := graphql.MustParseSchema(sdl, &resolver{}, graphql.DirectiveVisitors(authVisitor{}))
+```
+
+Key properties:
+
+- Visitors run after validation and before any resolver, so a rejected operation never reaches the database.
+- Errors are reported with the response path of the field, which makes them usable from clients.
+- Returning a `*errors.QueryError` keeps its extensions, locations and underlying error.
+- `DirectiveContext.DecodeArgs` decodes the directive arguments into a struct you define; `DirectiveContext.FieldArg` reads an argument of the field itself, falling back to the schema default when the query omits it.
+- Visitor names must be unique per schema, and the directive must be declared in the schema; otherwise `ParseSchema` returns an error.
+- Visitors are inherited by `Schema.Clone` and must be safe for concurrent use.
+
+`PreExecHook` complements the visitors when a decision depends on the whole
+selection set rather than a single field, for example a cost budget:
+
+```go
+var total int32 // filled by a @cost visitor
+
+graphql.PreExecHook(func(ctx context.Context, _ *ast.ExecutableDefinition, _ *ast.OperationDefinition, _ map[string]any) error {
+    if total > budget {
+        return fmt.Errorf("query cost %d exceeds budget %d", total, budget)
+    }
+    return nil
+})
+```
+
+Both hooks observe the operation; they do not change how fields are resolved.
 
 ### Custom Errors
 
